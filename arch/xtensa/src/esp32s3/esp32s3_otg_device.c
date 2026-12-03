@@ -469,6 +469,16 @@ struct esp32s3_usbdev_s
 
   spinlock_t lock;
 
+  /* Serialises access to the shared OTG hardware (DFIFO, FIFO flush,
+   * DAINTMSK, endpoint control registers).  The lock above cannot cover
+   * these: the DFIFO is touched from task and interrupt context, and
+   * enter_critical_section() only masks the local CPU on SMP, so two cores
+   * can drive the same DFIFO and leave an endpoint armed with XFRSIZ
+   * consumed, packets pending and no XFRC.
+   */
+
+  spinlock_t hwlock;
+
   /* ESP32-S3-specific fields */
 
   int cpu;                    /* CPU ID */
@@ -1143,6 +1153,15 @@ static void esp32s3_epin_transfer(struct esp32s3_ep_s *privep,
 {
   uint32_t pktcnt;
   uint32_t regval;
+  spinlock_t *lock;
+  irqstate_t flags;
+
+  /* Programming DIEPTSIZ/DIEPCTL and filling the DFIFO must be atomic with
+   * respect to the other CPU (see the hwlock declaration).
+   */
+
+  lock  = &privep->dev->hwlock;
+  flags = spin_lock_irqsave(lock);
 
   /* Read the DIEPSIZx register */
 
@@ -1230,6 +1249,8 @@ static void esp32s3_epin_transfer(struct esp32s3_ep_s *privep,
    */
 
   esp32s3_txfifo_write(privep, buf, nbytes);
+
+  spin_unlock_irqrestore(lock, flags);
 }
 
 /****************************************************************************
@@ -1269,7 +1290,14 @@ static void esp32s3_epin_request(struct esp32s3_usbdev_s *priv,
 
     if (depth > (free & OTG_DTXFSTS_MASK))
       {
+        {
+          spinlock_t *lk = &privep->dev->hwlock;
+          irqstate_t lf = spin_lock_irqsave(lk);
+
         esp32s3_txfifo_flush(OTG_GRSTCTL_TXFNUM_D(privep->epphy));
+
+          spin_unlock_irqrestore(lk, lf);
+        }
       }
   }
 
@@ -1310,7 +1338,14 @@ static void esp32s3_epin_request(struct esp32s3_usbdev_s *priv,
 
         if (depth > (free & OTG_DTXFSTS_MASK))
           {
+            {
+              spinlock_t *lk = &privep->dev->hwlock;
+              irqstate_t lf = spin_lock_irqsave(lk);
+
             esp32s3_txfifo_flush(OTG_GRSTCTL_TXFNUM_D(privep->epphy));
+
+              spin_unlock_irqrestore(lk, lf);
+            }
           }
       }
 
@@ -1522,6 +1557,8 @@ static void esp32s3_rxfifo_read(struct esp32s3_ep_s *privep,
                                 uint16_t len)
 {
   uint32_t regaddr;
+  spinlock_t *lock;
+  irqstate_t flags;
   int i;
 
   /* Get the address of the RxFIFO.  Note: there is only one RxFIFO so we
@@ -1529,6 +1566,9 @@ static void esp32s3_rxfifo_read(struct esp32s3_ep_s *privep,
    */
 
   regaddr = ESP32S3_OTG_DFIFO_DEP(EP0);
+
+  lock  = &privep->dev->hwlock;
+  flags = spin_lock_irqsave(lock);
 
   /* Read 32-bits and write 4 x 8-bits at time (to avoid unaligned
    * accesses)
@@ -1553,6 +1593,8 @@ static void esp32s3_rxfifo_read(struct esp32s3_ep_s *privep,
       *dest++ = data.b[2];
       *dest++ = data.b[3];
     }
+
+  spin_unlock_irqrestore(lock, flags);
 }
 
 /****************************************************************************
@@ -1568,6 +1610,8 @@ static void esp32s3_rxfifo_discard(struct esp32s3_ep_s *privep, int len)
   if (len > 0)
     {
       uint32_t regaddr;
+      spinlock_t *lock;
+      irqstate_t flags;
       int i;
 
       /* Get the address of the RxFIFO Note: there is only one RxFIFO so we
@@ -1575,6 +1619,9 @@ static void esp32s3_rxfifo_discard(struct esp32s3_ep_s *privep, int len)
        */
 
       regaddr = ESP32S3_OTG_DFIFO_DEP(EP0);
+
+      lock  = &privep->dev->hwlock;
+      flags = spin_lock_irqsave(lock);
 
       /* Read 32-bits at time */
 
@@ -1584,6 +1631,8 @@ static void esp32s3_rxfifo_discard(struct esp32s3_ep_s *privep, int len)
 
           UNUSED(data);
         }
+
+      spin_unlock_irqrestore(lock, flags);
     }
 }
 
@@ -1940,11 +1989,25 @@ static void esp32s3_ep_flush(struct esp32s3_ep_s *privep)
 {
   if (privep->isin)
     {
+      {
+        spinlock_t *lk = &privep->dev->hwlock;
+        irqstate_t lf = spin_lock_irqsave(lk);
+
       esp32s3_txfifo_flush(OTG_GRSTCTL_TXFNUM_D(privep->epphy));
+
+        spin_unlock_irqrestore(lk, lf);
+      }
     }
   else
     {
+      {
+        spinlock_t *lk = &privep->dev->hwlock;
+        irqstate_t lf = spin_lock_irqsave(lk);
+
       esp32s3_rxfifo_flush();
+
+        spin_unlock_irqrestore(lk, lf);
+      }
     }
 }
 
@@ -2116,7 +2179,14 @@ static void esp32s3_usbreset(struct esp32s3_usbdev_s *priv)
 
   /* Flush the EP0 Tx FIFO */
 
+  {
+    spinlock_t *lk = &priv->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
   esp32s3_txfifo_flush(OTG_GRSTCTL_TXFNUM_D(EP0));
+
+    spin_unlock_irqrestore(lk, lf);
+  }
 
   /* Tell the class driver that we are disconnected. The class driver should
    * then accept any new configurations.
@@ -2170,8 +2240,15 @@ static void esp32s3_usbreset(struct esp32s3_usbdev_s *priv)
 
   /* Mask all device endpoint interrupts except EP0 */
 
-  regval = (OTG_DAINT_IEP(EP0) | OTG_DAINT_OEP(EP0));
-  esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+  {
+    spinlock_t *lk = &priv->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
+    regval = (OTG_DAINT_IEP(EP0) | OTG_DAINT_OEP(EP0));
+    esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+
+    spin_unlock_irqrestore(lk, lf);
+  }
 
   /* Unmask OUT interrupts */
 
@@ -4090,9 +4167,16 @@ static int esp32s3_epout_configure(struct esp32s3_ep_s *privep,
 
   /* Enable the interrupt for this endpoint */
 
-  regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
-  regval |= OTG_DAINT_OEP(privep->epphy);
-  esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+  {
+    spinlock_t *lk = &privep->dev->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
+    regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
+    regval |= OTG_DAINT_OEP(privep->epphy);
+    esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+
+    spin_unlock_irqrestore(lk, lf);
+  }
   return OK;
 }
 
@@ -4190,9 +4274,16 @@ static int esp32s3_epin_configure(struct esp32s3_ep_s *privep,
 
   /* Enable the interrupt for this endpoint */
 
-  regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
-  regval |= OTG_DAINT_IEP(privep->epphy);
-  esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+  {
+    spinlock_t *lk = &privep->dev->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
+    regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
+    regval |= OTG_DAINT_IEP(privep->epphy);
+    esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+
+    spin_unlock_irqrestore(lk, lf);
+  }
 
   return OK;
 }
@@ -4321,9 +4412,16 @@ static void esp32s3_epout_disable(struct esp32s3_ep_s *privep)
 
   /* Disable endpoint interrupts */
 
-  regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
-  regval &= ~OTG_DAINT_OEP(privep->epphy);
-  esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+  {
+    spinlock_t *lk = &privep->dev->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
+    regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
+    regval &= ~OTG_DAINT_OEP(privep->epphy);
+    esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+
+    spin_unlock_irqrestore(lk, lf);
+  }
 
   /* Cancel any queued read requests */
 
@@ -4418,13 +4516,27 @@ static void esp32s3_epin_disable(struct esp32s3_ep_s *privep)
 
   /* Flush any data remaining in the TxFIFO */
 
+  {
+    spinlock_t *lk = &privep->dev->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
   esp32s3_txfifo_flush(OTG_GRSTCTL_TXFNUM_D(privep->epphy));
+
+    spin_unlock_irqrestore(lk, lf);
+  }
 
   /* Disable endpoint interrupts */
 
-  regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
-  regval &= ~OTG_DAINT_IEP(privep->epphy);
-  esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+  {
+    spinlock_t *lk = &privep->dev->hwlock;
+    irqstate_t lf = spin_lock_irqsave(lk);
+
+    regval = esp32s3_getreg(ESP32S3_OTG_DAINTMSK);
+    regval &= ~OTG_DAINT_IEP(privep->epphy);
+    esp32s3_putreg(regval, ESP32S3_OTG_DAINTMSK);
+
+    spin_unlock_irqrestore(lk, lf);
+  }
 
   /* Cancel any queued write requests */
 
@@ -5340,6 +5452,7 @@ static void esp32s3_swinitialize(struct esp32s3_usbdev_s *priv)
   memset(priv, 0, sizeof(struct esp32s3_usbdev_s));
 
   spin_lock_init(&priv->lock);
+  spin_lock_init(&priv->hwlock);
 
   priv->usbdev.ops = &g_devops;
   priv->usbdev.ep0 = &priv->epin[EP0].ep;
