@@ -3095,6 +3095,16 @@ static void cdcuart_dmasend(FAR struct uart_dev_s *dev)
   size_t reqlen;
   int ret;
 
+  /* Nothing to send: do not consume a request and do not submit an empty
+   * transfer.  A zero length request produces a ZLP that can leave the IN
+   * endpoint wedged with no completion interrupt.
+   */
+
+  if (xfer->length == 0 && xfer->nlength == 0)
+    {
+      return;
+    }
+
   /* Use the full per-request buffer capacity (see cdcuart_sendbuf). */
 
   reqlen = priv->wrreqlen;
@@ -3102,6 +3112,15 @@ static void cdcuart_dmasend(FAR struct uart_dev_s *dev)
   /* Peek at the request in the container at the head of the list */
 
   wrcontainer = (FAR struct cdcacm_wrreq_s *)sq_remfirst(&priv->txfree);
+  if (wrcontainer == NULL)
+    {
+      /* No free request: leave the data in the ring, it is retried when one
+       * of the outstanding requests is returned.
+       */
+
+      return;
+    }
+
   req = wrcontainer->req;
   priv->nwrq--;
 
